@@ -29,9 +29,16 @@ if not LocalPlayer then
 end
 
 local function getGlobalEnv()
-    local fn = rawget(_G, "getgenv")
-    if type(fn) == "function" then
+    local okG, fn = pcall(function() return getgenv end)
+    if okG and type(fn) == "function" then
         local ok, env = pcall(fn)
+        if ok and type(env) == "table" then
+            return env
+        end
+    end
+    local rawFn = rawget(_G, "getgenv")
+    if type(rawFn) == "function" then
+        local ok, env = pcall(rawFn)
         if ok and type(env) == "table" then
             return env
         end
@@ -11201,41 +11208,76 @@ EngineCore.ponderPriority = false
 EngineCore.remoteEngineEnabled = false
 EngineCore.remoteEngineUrl = "https://claude-ports.onrender.com"
 EngineCore.remoteCooldownUntil = 0
+EngineCore.remotePostFailStreak = 0
+EngineCore.remoteBgBusy = false
 EngineCore.remoteLastNps = 0
 EngineCore.remoteLastElapsedMs = 0
 EngineCore.remoteLastError = nil
 EngineCore.remoteLastTransport = nil
 
 local function findHttpRequestFromEnv()
-    for _, name in ipairs({ "request", "http_request" }) do
-        local okF, fenv = pcall(function() return getfenv and getfenv(0) end)
-        if okF and type(fenv) == "table" then
-            local okV, v = pcall(function() return fenv[name] end)
-            if okV and type(v) == "function" then return v end
-        end
-        local fn = rawget(GENV, name) or rawget(_G, name)
-        if type(fn) == "function" then return fn end
-        local okGenv, genvFn = pcall(function() return GENV[name] end)
-        if okGenv and type(genvFn) == "function" then return genvFn end
-        local okG, gFn = pcall(function() return _G[name] end)
-        if okG and type(gFn) == "function" then return gFn end
+    local okDirect, directFn = pcall(function()
+        return request
+            or http_request
+            or httprequest
+            or syn_request
+            or (type(http) == "table" and (http.request or http.Request or http.http_request))
+            or (type(syn) == "table" and (syn.request or syn.Request))
+            or (type(fluxus) == "table" and (fluxus.request or fluxus.Request))
+            or (type(krnl) == "table" and (krnl.request or krnl.Request))
+            or (type(electron) == "table" and (electron.request or electron.Request))
+            or (type(ox) == "table" and (ox.request or ox.Request))
+            or (type(Sentinel) == "table" and (Sentinel.request or Sentinel.Request))
+            or nil
+    end)
+    if okDirect and type(directFn) == "function" then
+        return directFn
     end
-    for _, tblName in ipairs({ "syn", "http", "fluxus" }) do
-        local tbl = rawget(GENV, tblName) or rawget(_G, tblName)
-        if type(tbl) ~= "table" then
-            local okF, fenv = pcall(function() return getfenv and getfenv(0) end)
-            if okF and type(fenv) == "table" then
-                local okT, fTbl = pcall(function() return fenv[tblName] end)
-                if okT and type(fTbl) == "table" then tbl = fTbl end
+
+    local envs = { GENV, _G }
+    local okGenvFn, gfn = pcall(function() return getgenv end)
+    if okGenvFn and type(gfn) == "function" then
+        local okE, env = pcall(gfn)
+        if okE and type(env) == "table" and env ~= GENV and env ~= _G then
+            table.insert(envs, 1, env)
+        end
+    end
+    for _, level in ipairs({ 0, 1 }) do
+        local okF, fenv = pcall(function() return getfenv and getfenv(level) end)
+        if okF and type(fenv) == "table" then
+            table.insert(envs, fenv)
+        end
+    end
+    local okS, sh = pcall(function() return shared end)
+    if okS and type(sh) == "table" then
+        table.insert(envs, sh)
+    end
+
+    for _, env in ipairs(envs) do
+        for _, name in ipairs({ "request", "http_request", "httprequest", "syn_request" }) do
+            local v = rawget(env, name)
+            if type(v) ~= "function" then
+                local okV, gv = pcall(function() return env[name] end)
+                if okV then v = gv end
+            end
+            if type(v) == "function" then
+                return v
             end
         end
-        if type(tbl) ~= "table" then
-            local okT, gTbl = pcall(function() return GENV[tblName] or _G[tblName] end)
-            if okT and type(gTbl) == "table" then tbl = gTbl end
-        end
-        if type(tbl) == "table" then
-            local okR, req = pcall(function() return tbl.request end)
-            if okR and type(req) == "function" then return req end
+        for _, tblName in ipairs({ "syn", "http", "fluxus", "krnl", "electron", "ox", "Sentinel" }) do
+            local tbl = rawget(env, tblName)
+            if type(tbl) ~= "table" then
+                local okT, gt = pcall(function() return env[tblName] end)
+                if okT then tbl = gt end
+            end
+            if type(tbl) == "table" then
+                for _, key in ipairs({ "request", "Request", "http_request" }) do
+                    local okR, req = pcall(function() return tbl[key] end)
+                    if okR and type(req) == "function" then
+                        return req
+                    end
+                end
+            end
         end
     end
     return nil
@@ -11248,7 +11290,7 @@ local function extractHttpResponse(resp)
     if type(resp) ~= "table" then
         return 0, nil
     end
-    local code = tonumber(resp.StatusCode or resp.statusCode or resp.Status or resp.status)
+    local code = tonumber(resp.StatusCode or resp.statusCode or resp.Status or resp.status or resp.code)
     if not code then
         if resp.Success == true or resp.success == true then
             code = 200
@@ -11256,8 +11298,60 @@ local function extractHttpResponse(resp)
             code = 0
         end
     end
-    local body = resp.Body or resp.body
+    local body = resp.Body or resp.body or resp.Data or resp.data
     return code, (type(body) == "string" and body or nil)
+end
+
+local function invokeHttpReq(reqFn, opts)
+    if not reqFn then
+        return false, "no executor request()"
+    end
+    local ok, resp = pcall(reqFn, opts)
+    if ok and (type(resp) == "table" or type(resp) == "string") then
+        return true, resp
+    end
+    local lowerOpts = {
+        url = opts.Url,
+        method = opts.Method,
+        headers = opts.Headers,
+        body = opts.Body,
+    }
+    local ok2, resp2 = pcall(reqFn, lowerOpts)
+    if ok2 and (type(resp2) == "table" or type(resp2) == "string") then
+        return true, resp2
+    end
+    return false, tostring(ok and "invalid response" or resp)
+end
+
+local function tryGameHttpGet(url)
+    local okGet, raw = pcall(function()
+        return game:HttpGet(url)
+    end)
+    if okGet and type(raw) == "string" and #raw > 0 then
+        return true, raw
+    end
+    local okAsync, rawAsync = pcall(function()
+        return game:HttpGetAsync(url)
+    end)
+    if okAsync and type(rawAsync) == "string" and #rawAsync > 0 then
+        return true, rawAsync
+    end
+    return false, tostring(okGet and "empty HttpGet" or raw)
+end
+
+local function decodeRemoteJson(body, transportTag)
+    if type(body) ~= "string" or #body == 0 then
+        return nil, transportTag .. " empty body"
+    end
+    local trimmed = string.match(body, "^%s*(.-)%s*$") or body
+    if string.sub(trimmed, 1, 1) == "<" then
+        return nil, transportTag .. " returned HTML (Render waking up)"
+    end
+    local dOk, parsed = pcall(function() return HttpService:JSONDecode(trimmed) end)
+    if not dOk or type(parsed) ~= "table" then
+        return nil, transportTag .. " invalid JSON"
+    end
+    return parsed, nil
 end
 
 function EngineCore.findHttpRequest()
@@ -11283,98 +11377,143 @@ function EngineCore.testRemoteEngine(rawUrl)
     end
     local reqFn = EngineCore.findHttpRequest()
     local started = os.clock()
-    local ok, resp = pcall(function()
+    local healthUrl = base .. "/health"
+    local healthData = nil
+    local healthErr = nil
+
+    for attempt = 1, 3 do
+        local ok, resp, errStr
         if reqFn then
-            return reqFn({ Url = base .. "/health", Method = "GET" })
+            ok, resp = invokeHttpReq(reqFn, {
+                Url = healthUrl,
+                Method = "GET",
+                Headers = { ["Accept"] = "application/json" },
+            })
+            if not ok then errStr = resp end
         end
-        return game:HttpGet(base .. "/health")
-    end)
-    if not ok then
-        return false, "Remote health failed: " .. tostring(resp)
+        if not ok then
+            local gOk, gRaw = tryGameHttpGet(healthUrl)
+            if gOk then
+                ok, resp = true, gRaw
+            elseif not errStr then
+                errStr = gRaw
+            end
+        end
+        if ok then
+            local code, body = extractHttpResponse(resp)
+            if code >= 200 and code < 300 and type(body) == "string" then
+                local parsed, jErr = decodeRemoteJson(body, "/health")
+                if parsed and parsed.ok then
+                    healthData = parsed
+                    break
+                end
+                healthErr = jErr or "Invalid JSON from /health"
+            else
+                healthErr = "Remote HTTP " .. tostring(code)
+            end
+        else
+            healthErr = "Remote health failed: " .. tostring(errStr or "unreachable")
+        end
+        if attempt < 3 then
+            task.wait(1.25)
+        end
     end
-    local code, body = extractHttpResponse(resp)
-    if code < 200 or code >= 300 or type(body) ~= "string" then
-        return false, "Remote HTTP " .. tostring(code)
-    end
-    local dOk, data = pcall(function() return HttpService:JSONDecode(body) end)
-    if not dOk or type(data) ~= "table" or not data.ok then
-        return false, "Invalid JSON response from /health."
+
+    if not healthData then
+        EngineCore.remoteLastError = healthErr or "Remote health unreachable"
+        return false, EngineCore.remoteLastError
     end
 
     local probeFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
     local searchTransport = nil
-    local postErr = nil
+    local errs = {}
+
     if reqFn then
-        local pOk, pResp = pcall(function()
-            return reqFn({
-                Url = base .. "/api/search",
-                Method = "POST",
-                Headers = { ["Content-Type"] = "application/json", ["Accept"] = "application/json" },
-                Body = HttpService:JSONEncode({
-                    fen = probeFen,
-                    timeLimitMs = 120,
-                    softLimitMs = 70,
-                    maxDepth = 4,
-                    minDepth = 2,
-                    multiPV = 1,
-                    style = "Normal",
-                    useBook = false,
-                }),
-            })
-        end)
+        local pOk, pResp = invokeHttpReq(reqFn, {
+            Url = base .. "/api/search",
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json", ["Accept"] = "application/json" },
+            Body = HttpService:JSONEncode({
+                fen = probeFen,
+                timeLimitMs = 150,
+                softLimitMs = 90,
+                maxDepth = 5,
+                minDepth = 2,
+                multiPV = 1,
+                style = "Normal",
+                useBook = false,
+            }),
+        })
         if pOk then
             local pCode, pBody = extractHttpResponse(pResp)
-            if pCode >= 200 and pCode < 300 and type(pBody) == "string" then
-                local jOk, pData = pcall(function() return HttpService:JSONDecode(pBody) end)
-                if jOk and type(pData) == "table" and pData.ok and type(pData.lines) == "table" and #pData.lines > 0 then
+            if pCode >= 200 and pCode < 300 then
+                local pData, pErr = decodeRemoteJson(pBody, "POST")
+                if pData and pData.ok and type(pData.lines) == "table" and #pData.lines > 0 then
                     searchTransport = "POST"
                 else
-                    postErr = "invalid POST search JSON"
+                    table.insert(errs, pErr or "POST empty lines")
                 end
             else
-                postErr = "POST HTTP " .. tostring(pCode)
+                table.insert(errs, "POST HTTP " .. tostring(pCode))
             end
         else
-            postErr = tostring(pResp)
+            table.insert(errs, "POST: " .. tostring(pResp))
         end
     else
-        postErr = "executor lacks request()"
+        table.insert(errs, "no request()")
     end
 
     if not searchTransport then
         local getUrl = base .. "/api/search?fen=" .. HttpService:UrlEncode(probeFen)
-            .. "&timeLimitMs=120&softLimitMs=70&maxDepth=4&minDepth=2&multiPV=1&useBook=0"
-        local gOk, gResp = pcall(function()
-            local okHttpGet, rawBody = pcall(function() return game:HttpGet(getUrl) end)
-            if okHttpGet and type(rawBody) == "string" and #rawBody > 0 then
-                return rawBody
-            end
-            if reqFn then
-                return reqFn({ Url = getUrl, Method = "GET" })
-            end
-            error(rawBody)
-        end)
-        if gOk then
-            local gCode, gBody = extractHttpResponse(gResp)
-            if gCode >= 200 and gCode < 300 and type(gBody) == "string" then
-                local jOk, gData = pcall(function() return HttpService:JSONDecode(gBody) end)
-                if jOk and type(gData) == "table" and gData.ok and type(gData.lines) == "table" and #gData.lines > 0 then
-                    searchTransport = "HttpGet"
+            .. "&timeLimitMs=150&softLimitMs=90&maxDepth=5&minDepth=2&multiPV=1&useBook=0"
+        if reqFn then
+            local gOk, gResp = invokeHttpReq(reqFn, {
+                Url = getUrl,
+                Method = "GET",
+                Headers = { ["Accept"] = "application/json" },
+            })
+            if gOk then
+                local gCode, gBody = extractHttpResponse(gResp)
+                if gCode >= 200 and gCode < 300 then
+                    local gData, gErr = decodeRemoteJson(gBody, "GET")
+                    if gData and gData.ok and type(gData.lines) == "table" and #gData.lines > 0 then
+                        searchTransport = "GET"
+                    else
+                        table.insert(errs, gErr or "GET empty lines")
+                    end
+                else
+                    table.insert(errs, "GET HTTP " .. tostring(gCode))
                 end
+            else
+                table.insert(errs, "GET: " .. tostring(gResp))
+            end
+        end
+        if not searchTransport then
+            local hOk, hRaw = tryGameHttpGet(getUrl)
+            if hOk then
+                local hData, hErr = decodeRemoteJson(hRaw, "HttpGet")
+                if hData and hData.ok and type(hData.lines) == "table" and #hData.lines > 0 then
+                    searchTransport = "HttpGet"
+                else
+                    table.insert(errs, hErr or "HttpGet empty lines")
+                end
+            else
+                table.insert(errs, "HttpGet: " .. tostring(hRaw))
             end
         end
     end
 
     if not searchTransport then
-        EngineCore.remoteLastError = postErr or "search endpoint unreachable"
+        EngineCore.remoteLastError = #errs > 0 and table.concat(errs, " | ") or "search endpoint unreachable"
         return false, "/health OK, but /api/search failed (" .. tostring(EngineCore.remoteLastError) .. ")."
     end
 
     EngineCore.remoteCooldownUntil = 0
+    EngineCore.remotePostFailStreak = searchTransport == "POST" and 0 or EngineCore.remotePostFailStreak
     EngineCore.remoteLastError = nil
     EngineCore.remoteLastTransport = searchTransport
     local ms = math.floor((os.clock() - started) * 1000 + 0.5)
-    return true, tostring(data.engine or "Remote Engine") .. " ready [" .. searchTransport .. "] (" .. tostring(ms) .. "ms)"
+    return true, tostring(healthData.engine or "Remote Engine") .. " ready [" .. searchTransport .. "] (" .. tostring(ms) .. "ms)"
 end
 
 function EngineCore.queryRemoteEngine(fen, options)
@@ -11386,7 +11525,7 @@ function EngineCore.queryRemoteEngine(fen, options)
         return nil
     end
 
-    local timeMs = math.max(80, math.min(5500, math.floor(((options and options.timeLimit) or 0.45) * 1000 + 0.5)))
+    local timeMs = math.max(80, math.min(7500, math.floor(((options and options.timeLimit) or 0.45) * 1000 + 0.5)))
     local softMs = math.max(40, math.min(timeMs, math.floor(((options and options.softLimit) or (timeMs * 0.55 / 1000)) * 1000 + 0.5)))
     local maxD = math.min(30, (options and options.maxDepth) or 24)
     local minD = math.min(maxD, (options and options.minDepth) or 4)
@@ -11411,35 +11550,53 @@ function EngineCore.queryRemoteEngine(fen, options)
     local reqFn = EngineCore.findHttpRequest()
     local data = nil
     local usedTransport = nil
-    local lastErr = nil
+    local errs = {}
 
-    if reqFn then
-        local ok, resp = pcall(function()
-            return reqFn({
+    if reqFn and (EngineCore.remotePostFailStreak or 0) < 3 then
+        local bodyJson = HttpService:JSONEncode(payload)
+        local maxPostTries = (options and options.background) and 1 or 2
+        for tryIdx = 1, maxPostTries do
+            local ok, resp = invokeHttpReq(reqFn, {
                 Url = base .. "/api/search",
                 Method = "POST",
                 Headers = { ["Content-Type"] = "application/json", ["Accept"] = "application/json" },
-                Body = HttpService:JSONEncode(payload),
+                Body = bodyJson,
             })
-        end)
-        if ok then
-            local code, body = extractHttpResponse(resp)
-            if code >= 200 and code < 300 and type(body) == "string" then
-                local dOk, parsed = pcall(function() return HttpService:JSONDecode(body) end)
-                if dOk and type(parsed) == "table" and parsed.ok and type(parsed.lines) == "table" and #parsed.lines > 0 then
-                    data = parsed
-                    usedTransport = "POST"
+            if ok then
+                local code, body = extractHttpResponse(resp)
+                if code >= 200 and code < 300 then
+                    local parsed, jErr = decodeRemoteJson(body, "POST")
+                    if parsed and parsed.ok and type(parsed.lines) == "table" then
+                        if #parsed.lines > 0 then
+                            data = parsed
+                            usedTransport = "POST"
+                            EngineCore.remotePostFailStreak = 0
+                        else
+                            table.insert(errs, "POST returned 0 lines")
+                        end
+                        break
+                    else
+                        table.insert(errs, jErr or "invalid POST payload")
+                        if tryIdx < maxPostTries and jErr and string.find(jErr, "HTML", 1, true) then
+                            task.wait(0.45)
+                        else
+                            break
+                        end
+                    end
+                elseif (code == 502 or code == 503 or code == 504) and tryIdx < maxPostTries then
+                    table.insert(errs, "POST HTTP " .. tostring(code))
+                    task.wait(0.55)
                 else
-                    lastErr = "invalid POST search payload"
+                    table.insert(errs, "POST HTTP " .. tostring(code))
+                    break
                 end
             else
-                lastErr = "POST HTTP " .. tostring(code)
+                table.insert(errs, "POST: " .. tostring(resp))
+                break
             end
-        else
-            lastErr = "POST error: " .. tostring(resp)
         end
-    else
-        lastErr = "no executor request()"
+    elseif not reqFn then
+        table.insert(errs, "no request()")
     end
 
     if not data then
@@ -11452,37 +11609,54 @@ function EngineCore.queryRemoteEngine(fen, options)
             .. "&style=" .. HttpService:UrlEncode(tostring(styleName))
             .. "&useBook=" .. (useBookVal and "1" or "0")
             .. "&allowGambitsAnyStyle=" .. (allowGambitsVal and "1" or "0")
-        local okGet, respGet = pcall(function()
-            local okHttpGet, rawBody = pcall(function() return game:HttpGet(getUrl) end)
-            if okHttpGet and type(rawBody) == "string" and #rawBody > 0 then
-                return rawBody
-            end
-            if reqFn then
-                return reqFn({ Url = getUrl, Method = "GET" })
-            end
-            error(rawBody)
-        end)
-        if okGet then
-            local code, body = extractHttpResponse(respGet)
-            if code >= 200 and code < 300 and type(body) == "string" then
-                local dOk, parsed = pcall(function() return HttpService:JSONDecode(body) end)
-                if dOk and type(parsed) == "table" and parsed.ok and type(parsed.lines) == "table" and #parsed.lines > 0 then
-                    data = parsed
-                    usedTransport = "GET"
+
+        if reqFn then
+            local okGet, respGet = invokeHttpReq(reqFn, {
+                Url = getUrl,
+                Method = "GET",
+                Headers = { ["Accept"] = "application/json" },
+            })
+            if okGet then
+                local code, body = extractHttpResponse(respGet)
+                if code >= 200 and code < 300 then
+                    local parsed, jErr = decodeRemoteJson(body, "GET")
+                    if parsed and parsed.ok and type(parsed.lines) == "table" and #parsed.lines > 0 then
+                        data = parsed
+                        usedTransport = "GET"
+                    else
+                        table.insert(errs, jErr or "GET 0 lines")
+                    end
                 else
-                    lastErr = (lastErr and (lastErr .. " | ") or "") .. "invalid GET search payload"
+                    table.insert(errs, "GET HTTP " .. tostring(code))
                 end
             else
-                lastErr = (lastErr and (lastErr .. " | ") or "") .. "GET HTTP " .. tostring(code)
+                table.insert(errs, "GET: " .. tostring(respGet))
             end
-        else
-            lastErr = (lastErr and (lastErr .. " | ") or "") .. "GET error: " .. tostring(respGet)
+        end
+
+        if not data then
+            local okHttpGet, rawBody = tryGameHttpGet(getUrl)
+            if okHttpGet then
+                local parsed, jErr = decodeRemoteJson(rawBody, "HttpGet")
+                if parsed and parsed.ok and type(parsed.lines) == "table" and #parsed.lines > 0 then
+                    data = parsed
+                    usedTransport = "HttpGet"
+                else
+                    table.insert(errs, jErr or "HttpGet 0 lines")
+                end
+            else
+                table.insert(errs, "HttpGet: " .. tostring(rawBody))
+            end
+        end
+
+        if data and reqFn and (EngineCore.remotePostFailStreak or 0) < 3 then
+            EngineCore.remotePostFailStreak = (EngineCore.remotePostFailStreak or 0) + 1
         end
     end
 
     if not data then
-        EngineCore.remoteLastError = lastErr or "remote search failed"
-        EngineCore.remoteCooldownUntil = os.clock() + 1.2
+        EngineCore.remoteLastError = #errs > 0 and table.concat(errs, " | ") or "remote search failed"
+        EngineCore.remoteCooldownUntil = os.clock() + ((options and options.background) and 4.0 or 1.4)
         if EngineCore.logEvent then
             EngineCore.logEvent("REMOTE FAIL: " .. tostring(EngineCore.remoteLastError))
         end
@@ -11548,10 +11722,10 @@ function EngineCore.evaluateBoard(board, colorToMove)
 end
 
 function EngineCore.claudeScoreToHub(score, selectedSide)
-    local hubScore = score
-    if math.abs(score) > 29700 then
-        local plies = 30000 - math.abs(score)
-        hubScore = (score > 0 and 1 or -1) * (MATE_SCORE - plies)
+    local hubScore = tonumber(score) or 0
+    if math.abs(hubScore) > 29700 then
+        local plies = 30000 - math.abs(hubScore)
+        hubScore = (hubScore > 0 and 1 or -1) * (MATE_SCORE - plies)
     end
     if selectedSide == "black" then
         hubScore = -hubScore
@@ -11564,19 +11738,38 @@ function EngineCore.claudeLinesToCandidates(board, selectedSide, lines, provider
     local enemy = opposite(selectedSide)
     local label = providerOverride or "Claude 6 Gemini Edition"
     for _, line in ipairs(lines or {}) do
-        local move = EngineCore.findLegalMoveByUci(board, selectedSide, line.uci)
+        local rawUci = line.uci or line.move
+        if type(rawUci) == "string" then
+            rawUci = string.gsub(rawUci, "%s+", "")
+        end
+        local move = rawUci and EngineCore.findLegalMoveByUci(board, selectedSide, rawUci) or nil
         if move then
+            local pvList = line.pv
+            if type(pvList) == "string" then
+                local parts = {}
+                for tok in string.gmatch(pvList, "%S+") do
+                    table.insert(parts, tok)
+                end
+                pvList = parts
+            elseif type(pvList) ~= "table" then
+                pvList = { rawUci }
+            end
             local reply = nil
-            if line.pv and line.pv[2] then
+            if pvList and pvList[2] then
                 local nextBoard = move._nextBoard or applyMove(board, move)
-                reply = EngineCore.findLegalMoveByUci(nextBoard, enemy, line.pv[2])
+                reply = EngineCore.findLegalMoveByUci(nextBoard, enemy, pvList[2])
+            end
+            local sc = tonumber(line.score) or tonumber(line.cp)
+            if sc == nil and tonumber(line.mate) then
+                local m = tonumber(line.mate)
+                sc = (m > 0 and 1 or -1) * (30000 - math.abs(m) * 2)
             end
             table.insert(candidates, {
                 move = move,
                 reply = reply,
-                score = EngineCore.claudeScoreToHub(line.score, selectedSide),
-                depth = line.depth,
-                line = line.pv,
+                score = EngineCore.claudeScoreToHub(sc or 0, selectedSide),
+                depth = tonumber(line.depth) or 0,
+                line = pvList,
                 provider = label,
             })
         end
@@ -11611,12 +11804,21 @@ function EngineCore.claudeSearch(board, selectedSide, options)
     end
 
     local fenToSearch = options.fen or EngineCore.boardToFen(board, selectedSide)
-    if not isBackground and EngineCore.remoteEngineEnabled and not options.onlyMoves then
+    local allowRemote = EngineCore.remoteEngineEnabled == true
+        and not options.onlyMoves
+        and (not isBackground or (options.allowRemoteBackground == true and (EngineCore.foregroundWanted or 0) == 0 and not EngineCore.remoteBgBusy))
+    if allowRemote then
         if combinedCancel() then
             releaseForeground()
             return nil
         end
+        if isBackground then
+            EngineCore.remoteBgBusy = true
+        end
         local remoteRes = EngineCore.queryRemoteEngine(fenToSearch, options)
+        if isBackground then
+            EngineCore.remoteBgBusy = false
+        end
         if combinedCancel() then
             releaseForeground()
             return nil
@@ -11795,7 +11997,7 @@ function EngineCore.ponderKey(board, side, modeName)
         .. tostring(EngineCore.enginePreference) .. ":" .. tostring(EngineCore.eloSkill)
 end
 
-function EngineCore.storePonderPlan(board, side, modeName, candidates, depth, opening, gambit, nodes, nps, elapsed)
+function EngineCore.storePonderPlan(board, side, modeName, candidates, depth, opening, gambit, nodes, nps, elapsed, isRemote)
     if (tonumber(nodes) or 0) <= 0 then
         return
     end
@@ -11811,7 +12013,7 @@ function EngineCore.storePonderPlan(board, side, modeName, candidates, depth, op
     end
     local key = EngineCore.ponderKey(board, side, modeName)
     local existing = EngineCore.ponderPlans[key]
-    if existing and (existing.depth or 0) > (depth or 0) then
+    if existing and (existing.depth or 0) > (depth or 0) and not (isRemote and not existing.remote) then
         return
     end
     if not existing then
@@ -11828,6 +12030,7 @@ function EngineCore.storePonderPlan(board, side, modeName, candidates, depth, op
         nodes = tonumber(nodes) or 0,
         nps = tonumber(nps) or 0,
         elapsed = tonumber(elapsed) or 0,
+        remote = isRemote == true,
     }
 end
 
@@ -11835,6 +12038,9 @@ function EngineCore.getPlannedAnalysis(board, selectedSide, modeName)
     local mode = ENGINE_MODES[modeName] or ENGINE_MODES.Blitz
     local requiredDepth = math.max(5, (mode.minDepth or 6) - 1)
     local entry = EngineCore.ponderPlans[EngineCore.ponderKey(board, selectedSide, modeName)]
+    if entry and EngineCore.remoteEngineEnabled and not entry.remote then
+        return nil, nil
+    end
     if entry and (tonumber(entry.depth) or 0) >= requiredDepth and (tonumber(entry.nodes) or 0) > 0 then
         local list = EngineCore.deserializeCandidates(board, selectedSide, entry.candidates)
         if #list > 0 then
@@ -11846,9 +12052,10 @@ function EngineCore.getPlannedAnalysis(board, selectedSide, modeName)
                 timedOut = false,
                 planned = true,
                 pondered = true,
+                remote = entry.remote == true,
                 opening = entry.opening,
                 gambit = entry.gambit,
-                provider = "Claude 6 Gemini (pondered)",
+                provider = entry.remote and "Claude 7 Remote (pondered)" or "Claude 6 Gemini (pondered)",
             }
         end
     end
@@ -11976,20 +12183,30 @@ local function searchTopMoves(board, selectedSide, modeName, progressCallback, c
         warn("[Claude 6 Gemini] search error: " .. tostring(result.error))
     end
 
+    local rejectedMoves = {}
+    if result and result.lines and #result.lines > 0 and #candidates < #result.lines then
+        local mapped = {}
+        for _, candidate in ipairs(candidates) do
+            mapped[EngineCore.normalizeCastlingUci(board, selectedSide, moveToCoordinates(candidate.move))] = true
+        end
+        for _, line in ipairs(result.lines) do
+            local rawUci = tostring(line.uci or line.move or "")
+            local norm = EngineCore.normalizeCastlingUci(board, selectedSide, rawUci)
+            if not mapped[norm] then
+                table.insert(rejectedMoves, rawUci)
+            end
+        end
+    end
+
     local neededLines = math.min(lineCount, #rootMoves)
-    if #candidates < neededLines and not cancelled() then
-        if result and result.lines and #result.lines > 0 then
-            local mapped = {}
-            for _, candidate in ipairs(candidates) do
-                mapped[moveToCoordinates(candidate.move)] = true
-            end
-            local rejected = {}
-            for _, line in ipairs(result.lines) do
-                if not mapped[line.uci] then
-                    table.insert(rejected, line.uci)
-                end
-            end
-            EngineCore.logEvent("INPUT MISMATCH: engine moves rejected: " .. table.concat(rejected, " ")
+    local shouldRecover = not cancelled() and (
+        #candidates == 0
+        or #rejectedMoves > 0
+        or (#candidates < neededLines and not (result and result.remote))
+    )
+    if shouldRecover then
+        if #rejectedMoves > 0 then
+            EngineCore.logEvent("INPUT MISMATCH: engine moves rejected: " .. table.concat(rejectedMoves, " ")
                 .. " | fen " .. EngineCore.boardToFen(board, selectedSide))
         end
         local safeFen = string.gsub(EngineCore.boardToFen(board, selectedSide), "^(%S+ %S+) %S+ %S+ (.*)$", "%1 - - %2")
@@ -12024,13 +12241,17 @@ local function searchTopMoves(board, selectedSide, modeName, progressCallback, c
         end
     end
 
+    local isRemoteResult = result ~= nil and result.remote == true
     local info = {
         depth = result and result.depth or 0,
         nodes = result and result.nodes or 0,
         elapsed = os.clock() - startedAt,
         timedOut = result ~= nil and result.timedOut == true,
         provider = provider,
-        engine = "Claude 6 Gemini Edition",
+        remote = isRemoteResult,
+        transport = result and result.transport or nil,
+        remoteError = (isRemoteOn and not isRemoteResult) and (EngineCore.remoteLastError or "remote returned no moves") or nil,
+        engine = isRemoteResult and "Claude 7 Remote" or "Claude 6 Gemini Edition",
         style = style,
         nps = result and result.nps or 0,
         book = result and result.book == true or false,
@@ -12286,6 +12507,7 @@ function EngineCore.ponderOpponentTurn(generation, sessionCtx, board, side, mode
             useBook = (roundIdx == 1),
             easyMinDepth = 0, qchecks = false, singular = false,
             background = true,
+            allowRemoteBackground = (EngineCore.remoteEngineEnabled == true and roundIdx <= 2),
             ponderPriority = EngineCore.ponderPriority,
             cancelCheck = cancelled,
             yieldEvery = 0.006,
@@ -12327,6 +12549,7 @@ function EngineCore.ponderOpponentTurn(generation, sessionCtx, board, side, mode
                     style = style, useBook = (roundIdx == 1),
                     easyMinDepth = 0, qchecks = (roundIdx >= 3), singular = false,
                     background = true,
+                    allowRemoteBackground = (EngineCore.remoteEngineEnabled == true and roundIdx <= 2 and index <= 2),
                     ponderPriority = EngineCore.ponderPriority,
                     cancelCheck = cancelled,
                     yieldEvery = 0.006,
@@ -12345,9 +12568,9 @@ function EngineCore.ponderOpponentTurn(generation, sessionCtx, board, side, mode
                     local replyMove = EngineCore.findLegalMoveByUci(board, opponent, reply.uci)
                     if replyMove then
                         local boardC = replyMove._nextBoard or applyMove(board, replyMove)
-                        local candidates = EngineCore.claudeLinesToCandidates(boardC, side, result.lines)
+                        local candidates = EngineCore.claudeLinesToCandidates(boardC, side, result.lines, result.remote and "Claude 7 Remote" or nil)
                         if #candidates > 0 then
-                            EngineCore.storePonderPlan(boardC, side, modeName, candidates, result.depth, result.opening, result.gambit, result.nodes, result.nps, result.elapsed)
+                            EngineCore.storePonderPlan(boardC, side, modeName, candidates, result.depth, result.opening, result.gambit, result.nodes, result.nps, result.elapsed, result.remote == true)
                         end
                     end
                 end
@@ -12494,15 +12717,16 @@ function EngineCore.ponderPredicted(generation, board, best, side, modeName)
             multiPV = TOP_MOVE_COUNT, style = style, useBook = false,
             easyMinDepth = 0, qchecks = (roundIdx >= 2), singular = false,
             background = true,
+            allowRemoteBackground = (EngineCore.remoteEngineEnabled == true and roundIdx == 1),
             cancelCheck = cancelled,
             yieldEvery = 0.008,
             yieldMin = EngineCore.PONDER_YIELD_MIN, yieldMax = EngineCore.PONDER_YIELD_MAX,
         })
         if not ponderAlive() then return end
         if result and result.lines and #result.lines > 0 and not result.cancelled then
-            local candidates = EngineCore.claudeLinesToCandidates(boardC, side, result.lines)
+            local candidates = EngineCore.claudeLinesToCandidates(boardC, side, result.lines, result.remote and "Claude 7 Remote" or nil)
             if #candidates > 0 then
-                EngineCore.storePonderPlan(boardC, side, modeName, candidates, result.depth, result.opening, result.gambit, result.nodes, result.nps, result.elapsed)
+                EngineCore.storePonderPlan(boardC, side, modeName, candidates, result.depth, result.opening, result.gambit, result.nodes, result.nps, result.elapsed, result.remote == true)
                 EngineCore.storeLastTurnPvHint(nextBoard, opposite(side), side, moveToCoordinates(candidates[1].move), moveToCoordinates(best.reply))
             end
         end
@@ -14059,7 +14283,8 @@ function MobileSupport.updateHeaderPills()
     pills.live.BackgroundColor3 = liveOn and Color3.fromRGB(28, 72, 56) or Color3.fromRGB(48, 38, 44)
     pills.live.TextColor3 = liveOn and THEME.success or THEME.muted
 
-    pills.engine.Text = "  " .. string.upper(engineMode) .. " • " .. string.upper(EngineCore.enginePreference or "Normal") .. "  "
+    pills.engine.Text = (EngineCore.remoteEngineEnabled and "  REMOTE • " or "  ")
+        .. string.upper(engineMode) .. " • " .. string.upper(EngineCore.enginePreference or "Normal") .. "  "
 end
 
 local function updateSideButtons()
@@ -14742,7 +14967,7 @@ local function displayCandidates(board, sessionCtx, candidates, searchInfo)
         and THEME.warning
         or THEME.success
 
-    if EngineCore.ReviewSystem and searchInfo and searchInfo.provider == "Claude 6 Gemini Edition" then
+    if EngineCore.ReviewSystem and searchInfo and (searchInfo.provider == "Claude 6 Gemini Edition" or searchInfo.provider == "Claude 7 Remote") then
         EngineCore.ReviewSystem.seedFromCandidates(EngineCore.boardToFen(board, displaySide), EngineCore.fullCandidates or candidates, searchInfo.depth)
     end
     pcall(EngineCore.recordAnalysis, board, displaySide, EngineCore.fullCandidates or candidates, searchInfo, engineMode)
@@ -15092,19 +15317,28 @@ local function runAnalysis(generation, forceFresh)
     displayCandidates(board, sessionCtx, filteredCandidates, searchInfo)
 
     if #filteredCandidates > 0 then
+        local srcLabel = searchInfo.planned and "Pre-planned" or (searchInfo.provider or "Claude 6 Gemini Edition")
+        if searchInfo.remote and searchInfo.transport then
+            srcLabel = srcLabel .. " [" .. tostring(searchInfo.transport) .. "]"
+        end
+        local npsNum = tonumber(searchInfo.nps) or 0
+        local npsTag = (searchInfo.remote and npsNum >= 1000) and string.format(" (%.0fk nps)", npsNum / 1000) or ""
+        local fbTag = searchInfo.remoteError and (" • Remote fallback: " .. tostring(searchInfo.remoteError)) or ""
         setStatus(
             string.format(
-                "ChessBlox ply %d (%s) • %s • depth %d • %d nodes • %.2fs%s",
+                "ChessBlox ply %d (%s) • %s • depth %d • %d nodes%s • %.2fs%s%s",
                 startPly,
                 string.upper(analysisSide),
-                searchInfo.planned and "Pre-planned" or (searchInfo.provider or "Claude 6 Gemini Edition"),
+                srcLabel,
                 tonumber(searchInfo.depth) or 0,
                 tonumber(searchInfo.nodes) or 0,
+                npsTag,
                 tonumber(searchInfo.elapsed) or 0,
                 (searchInfo.opening and (" • " .. searchInfo.opening) or "")
-                    .. (searchInfo.gambit and (" • GAMBIT: " .. searchInfo.gambit.name) or "")
+                    .. (searchInfo.gambit and (" • GAMBIT: " .. searchInfo.gambit.name) or ""),
+                fbTag
             ),
-            THEME.success
+            searchInfo.remoteError and THEME.warning or THEME.success
         )
     else
         if isKingInCheck(board, analysisSide) then
@@ -15413,6 +15647,9 @@ if MobileSupport.remoteUrlBox then
         EngineCore.remoteEngineUrl = EngineCore.normalizeRemoteUrl(MobileSupport.remoteUrlBox.Text)
         MobileSupport.remoteUrlBox.Text = EngineCore.remoteEngineUrl
         EngineCore.remoteCooldownUntil = 0
+        EngineCore.remotePostFailStreak = 0
+        EngineCore.remoteLastError = nil
+        lastAnalyzedSignature = nil
         if EngineCore.remoteEngineUrl ~= "" then
             setStatus("Remote URL saved: " .. EngineCore.remoteEngineUrl, THEME.accent2)
         end
@@ -15430,15 +15667,38 @@ MobileSupport.settingsPanel.RemoteEngineSwitch.Activated:Connect(function()
         setStatus("Paste your server URL into the Remote URL box first.", THEME.warning)
         return
     end
+    EngineCore.abortActiveAnalysis(false)
     EngineCore.remoteEngineEnabled = not EngineCore.remoteEngineEnabled
     EngineCore.remoteCooldownUntil = 0
+    EngineCore.remotePostFailStreak = 0
+    EngineCore.remoteLastError = nil
+    EngineCore.ponderPlans, EngineCore.ponderPlanOrder = {}, {}
+    EngineCore.analysisPlanCache, EngineCore.analysisPlanOrder = {}, {}
+    lastAnalyzedSignature = nil
     updateClaudeButtons()
-    setStatus(
-        EngineCore.remoteEngineEnabled
-            and ("Remote engine ON (" .. EngineCore.remoteEngineUrl .. ") — zero client search lag.")
-            or "Remote engine OFF — using local Luau search.",
-        EngineCore.remoteEngineEnabled and THEME.success or THEME.warning
-    )
+    if not EngineCore.remoteEngineEnabled then
+        setStatus("Remote engine OFF — using local Luau search.", THEME.warning)
+        return
+    end
+    setStatus("Remote engine ON — connecting to " .. EngineCore.remoteEngineUrl .. "...", THEME.accent2)
+    task.spawn(function()
+        local ok, msg = EngineCore.testRemoteEngine(EngineCore.remoteEngineUrl)
+        if not alive() or not EngineCore.remoteEngineEnabled then
+            return
+        end
+        if ok then
+            setStatus(msg .. " — Remote ON", THEME.success)
+            local s = ChessBloxAdapter.getSession()
+            if aiEnabled and s and ChessBloxAdapter.isSessionActive(s) and not s.over then
+                local snap = MobileSupport.cachedSnapshot
+                if snap and (EngineCore.spectateMode or snap.turn == selectedSide) then
+                    startAnalysis(true)
+                end
+            end
+        else
+            setStatus("Remote ON warning: " .. tostring(msg) .. " (fallback Luau until reachable)", THEME.warning)
+        end
+    end)
 end)
 
 MobileSupport.settingsPanel.RemoteTestSwitch.Activated:Connect(function()
@@ -15452,8 +15712,19 @@ MobileSupport.settingsPanel.RemoteTestSwitch.Activated:Connect(function()
         if ok and alive() then
             EngineCore.remoteEngineEnabled = true
             EngineCore.remoteCooldownUntil = 0
+            EngineCore.remotePostFailStreak = 0
+            EngineCore.ponderPlans, EngineCore.ponderPlanOrder = {}, {}
+            EngineCore.analysisPlanCache, EngineCore.analysisPlanOrder = {}, {}
+            lastAnalyzedSignature = nil
             updateClaudeButtons()
             setStatus(msg .. " — Remote ON", THEME.success)
+            local s = ChessBloxAdapter.getSession()
+            if aiEnabled and s and ChessBloxAdapter.isSessionActive(s) and not s.over then
+                local snap = MobileSupport.cachedSnapshot
+                if snap and (EngineCore.spectateMode or snap.turn == selectedSide) then
+                    startAnalysis(true)
+                end
+            end
         else
             setStatus(msg, THEME.danger)
         end
